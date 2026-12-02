@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Merge the latest upstream release into master and publish the matching fork
 # release. The fork release is the upstream version plus one numeric component
-# (4.0.17 -> 4.0.17.1), because the fork keeps a small local patch on master.
+# (5.0.3 -> 5.0.3.1), because the fork keeps a small local patch on master.
 # Each sync adds a single merge commit to master that also carries the fork
 # version, so the tag points at it.
 #
@@ -18,8 +18,9 @@ set -euo pipefail
 UPSTREAM_REPOSITORY="${UPSTREAM_REPOSITORY:-RobHofmann/HomeAssistant-GreeClimateComponent}"
 UPSTREAM_GIT_URL="${UPSTREAM_GIT_URL:-https://github.com/${UPSTREAM_REPOSITORY}.git}"
 REPOSITORY="${GITHUB_REPOSITORY:-}"
-MANIFEST="custom_components/gree/manifest.json"
+MANIFEST="custom_components/gree_custom/manifest.json"
 FORK_DOCUMENTATION="${FORK_DOCUMENTATION:-https://github.com/${REPOSITORY}}"
+FORK_ISSUE_TRACKER="${FORK_DOCUMENTATION}/issues"
 DRY_RUN="${DRY_RUN:-false}"
 
 log() {
@@ -65,13 +66,15 @@ upstream_commit=$(git rev-parse "refs/tags/${upstream_tag}^{commit}")
 git fetch --force origin "refs/tags/${fork_tag}:refs/tags/${fork_tag}" 2>/dev/null || true
 
 # Write the manifest for a fork release: the fork's build version and its own
-# documentation URL. Any other manifest field the fork wants to keep has to be
-# applied here, because the upstream merge starts from upstream's manifest.
+# documentation and issue URL. Any other manifest field the fork wants to keep
+# has to be applied here, because the upstream merge starts from upstream's
+# manifest.
 set_manifest() {
   local version=$1 tmp
   tmp=$(mktemp)
   jq --indent 2 --arg v "$version" --arg d "$FORK_DOCUMENTATION" \
-    '.version = $v | .documentation = $d' "$MANIFEST" >"$tmp"
+    --arg i "$FORK_ISSUE_TRACKER" \
+    '.version = $v | .documentation = $d | .issue_tracker = $i' "$MANIFEST" >"$tmp"
   mv "$tmp" "$MANIFEST"
 }
 
