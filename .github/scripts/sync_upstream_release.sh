@@ -122,22 +122,37 @@ if git merge-base --is-ancestor "$upstream_commit" HEAD; then
     git commit -m "Release ${fork_tag}"
   fi
 else
-  # The fork keeps manifest fields of its own: the trailing build component and
-  # its documentation URL, right next to the version upstream bumps in every
-  # release. That file conflicts in every sync by design, so expect exactly that
-  # conflict, take upstream's manifest for the merge, then apply the fork fields
-  # and commit once: master gets one merge commit per upstream release instead
-  # of restore + merge + release.
+  # The fork owns two files that upstream also edits: the manifest carries the
+  # fork build version and its links, and the README carries the fork banner and
+  # its own links. Upstream touches both in a release, so a conflict in exactly
+  # these files is expected. Take upstream's manifest and let set_manifest apply
+  # the fork fields, keep the fork README, then commit once: master gets one
+  # merge commit per upstream release instead of restore + merge + release.
   log "Merging upstream $upstream_tag into master."
   if ! git merge --no-commit --no-ff "$upstream_commit"; then
-    conflicted=$(git diff --name-only --diff-filter=U)
-    if [[ "$conflicted" != "$MANIFEST" ]]; then
+    mapfile -t conflicted < <(git diff --name-only --diff-filter=U)
+    if [[ ${#conflicted[@]} -eq 0 ]]; then
       git merge --abort 2>/dev/null || true
-      log "Unexpected merge failure; conflicted paths: ${conflicted:-none}"
-      die "could not merge upstream $upstream_tag cleanly; resolve this on master and rerun the workflow"
+      die "could not merge upstream $upstream_tag; git reported no conflicted paths"
     fi
-    log "Manifest conflict as expected; taking upstream's ${MANIFEST}."
-    git checkout --theirs -- "$MANIFEST"
+    for path in "${conflicted[@]}"; do
+      case "$path" in
+        "$MANIFEST")
+          log "Manifest conflict as expected; taking upstream's ${MANIFEST}."
+          git checkout --theirs -- "$MANIFEST"
+          ;;
+        README.md)
+          log "README conflict as expected; keeping the fork README."
+          git checkout --ours -- README.md
+          git add -- README.md
+          ;;
+        *)
+          git merge --abort 2>/dev/null || true
+          log "Unexpected merge failure; conflicted path: $path"
+          die "could not merge upstream $upstream_tag cleanly; resolve this on master and rerun the workflow"
+          ;;
+      esac
+    done
   fi
 
   log "Recording fork release $fork_tag in the merge commit."
