@@ -102,6 +102,25 @@ publish_release() {
   gh "${args[@]}"
 }
 
+# GitHub refuses a push that creates or updates a workflow file when the push
+# uses the workflow token. Upstream edits .github/workflows too, so a sync that
+# carried those files would be rejected. Keep the fork's workflow files and log
+# what upstream wanted to change.
+keep_fork_workflows() {
+  local path
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    if git cat-file -e "HEAD:${path}" 2>/dev/null; then
+      log "Keeping the fork's ${path}. The workflow token cannot push workflow changes."
+      git restore --source=HEAD --staged --worktree -- "$path"
+    else
+      log "Leaving out upstream ${path}. The workflow token cannot push workflow changes."
+      git rm -q --cached -- "$path"
+      rm -f -- "$path"
+    fi
+  done < <(git diff --name-only --diff-filter=ACDMRT HEAD -- .github/workflows)
+}
+
 # If a previous run pushed the tag but died before creating the release, just
 # publish the release for the existing tag.
 if git rev-parse -q --verify "refs/tags/${fork_tag}" >/dev/null; then
@@ -122,12 +141,14 @@ if git merge-base --is-ancestor "$upstream_commit" HEAD; then
     git commit -m "Release ${fork_tag}"
   fi
 else
-  # The fork owns two files that upstream also edits: the manifest carries the
-  # fork build version and its links, and the README carries the fork banner and
-  # its own links. Upstream touches both in a release, so a conflict in exactly
-  # these files is expected. Take upstream's manifest and let set_manifest apply
-  # the fork fields, keep the fork README, then commit once: master gets one
-  # merge commit per upstream release instead of restore + merge + release.
+  # The fork owns the files that upstream also edits: the manifest carries the
+  # fork build version and its links, the README carries the fork banner and its
+  # own links, and the workflow files cannot be pushed with the workflow token.
+  # Upstream touches all three in a release, so a conflict in exactly these files
+  # is expected. Take upstream's manifest and let set_manifest apply the fork
+  # fields, keep the fork README and workflow files, then commit once: master
+  # gets one merge commit per upstream release instead of restore + merge +
+  # release.
   log "Merging upstream $upstream_tag into master."
   if ! git merge --no-commit --no-ff "$upstream_commit"; then
     mapfile -t conflicted < <(git diff --name-only --diff-filter=U)
@@ -146,6 +167,16 @@ else
           git checkout --ours -- README.md
           git add -- README.md
           ;;
+        .github/workflows/*)
+          log "Workflow conflict as expected; keeping the fork's ${path}."
+          if git cat-file -e "HEAD:${path}" 2>/dev/null; then
+            git checkout HEAD -- "$path"
+            git add -- "$path"
+          else
+            git rm -q --cached -- "$path"
+            rm -f -- "$path"
+          fi
+          ;;
         *)
           git merge --abort 2>/dev/null || true
           log "Unexpected merge failure; conflicted path: $path"
@@ -156,6 +187,7 @@ else
   fi
 
   log "Recording fork release $fork_tag in the merge commit."
+  keep_fork_workflows
   set_manifest "$fork_tag"
   git add "$MANIFEST"
   git commit -m "Sync upstream release ${upstream_tag} (fork ${fork_tag})"

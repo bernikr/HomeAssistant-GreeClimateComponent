@@ -2,9 +2,9 @@
 # Local end-to-end test for .github/scripts/sync_upstream_release.sh using
 # throwaway bare repositories and a stubbed gh. Nothing here touches GitHub.
 #
-# The fork owns README.md and the manifest fields that the script sets, so an
-# upstream release that edits the same lines must still sync. Any other
-# conflict must stop the sync before it pushes.
+# The fork owns README.md, the manifest fields that the script sets, and the
+# workflow files, so an upstream release that edits the same lines must still
+# sync. Any other conflict must stop the sync before it pushes.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -101,6 +101,11 @@ cat >"$TMP/work/README.md" <<'EOF'
 
 # Fork title
 EOF
+mkdir -p "$TMP/work/.github/workflows"
+cat >"$TMP/work/.github/workflows/fork.yml" <<'EOF'
+name: Fork
+on: push
+EOF
 jq --indent 2 '.version = "5.0.4.1" | .documentation = "https://github.com/fork/repo"' \
   "$TMP/work/custom_components/gree_custom/manifest.json" >"$TMP/m" &&
   mv "$TMP/m" "$TMP/work/custom_components/gree_custom/manifest.json"
@@ -127,6 +132,15 @@ Upstream text.
 EOF
 manifest 5.0.5 "https://github.com/hass-gree/gree-climate"
 printf 'frame 5.0.5\n' >"$TMP/upstream-src/code.txt"
+mkdir -p "$TMP/upstream-src/.github/workflows"
+cat >"$TMP/upstream-src/.github/workflows/fork.yml" <<'EOF'
+name: Upstream
+on: push
+EOF
+cat >"$TMP/upstream-src/.github/workflows/link-issue.yml" <<'EOF'
+name: Link issue
+on: issue_comment
+EOF
 git -C "$TMP/upstream-src" add .
 git -C "$TMP/upstream-src" -c user.name=upstream -c user.email=upstream@example.com \
   commit -qm 'Release 5.0.5'
@@ -138,10 +152,17 @@ cd "$TMP/work"
 "$SCRIPT" | tee "$TMP/run1.log"
 
 grep -q 'README conflict as expected; keeping the fork README' "$TMP/run1.log"
+grep -qF "Workflow conflict as expected; keeping the fork's .github/workflows/fork.yml" "$TMP/run1.log"
+grep -qF "Leaving out upstream .github/workflows/link-issue.yml" "$TMP/run1.log"
 grep -qx '5.0.5.1' "$STATE/releases.log"
 upstream_commit=$(git -C "$TMP/upstream-src" rev-parse '5.0.5^{commit}')
 git -C "$TMP/fork.git" merge-base --is-ancestor "$upstream_commit" master
 [[ "$(git -C "$TMP/fork.git" show master:README.md)" == *"The fork keeps its own README"* ]]
+[[ "$(git -C "$TMP/fork.git" show master:.github/workflows/fork.yml)" == *"name: Fork"* ]]
+if git -C "$TMP/fork.git" cat-file -e master:.github/workflows/link-issue.yml 2>/dev/null; then
+  echo 'FAIL: an upstream workflow file reached fork master'
+  exit 1
+fi
 [[ "$(git -C "$TMP/fork.git" show master:custom_components/gree_custom/manifest.json | jq -r .version)" == '5.0.5.1' ]]
 [[ "$(git -C "$TMP/fork.git" show master:custom_components/gree_custom/manifest.json | jq -r .documentation)" == 'https://github.com/test/fork' ]]
 git -C "$TMP/fork.git" show master:code.txt | grep -qx 'frame 5.0.5'
