@@ -1,6 +1,7 @@
 """Handles UDP connections."""
 
 import asyncio
+from collections.abc import Callable
 import json
 import logging
 from typing import Any, cast, override
@@ -40,19 +41,22 @@ class GreeUdpTransport(GreeBaseTransport):
         return f"Local({self.ip_addr})"
 
     async def _get_stream(self) -> asyncio_dgram.DatagramClient:
-        """Create stream once and reuse it while possible."""
+        """Create the stream if there is none."""
+        # No log here: request() opens a new stream for every request, so a
+        # debug line per stream would fill the log on each poll
         async with self._stream_lock:
             if self._stream is None:
-                _LOGGER.debug("Creating stream for %s", self.ip_addr)
                 self._stream = await asyncio_dgram.connect((self.ip_addr, self.port))
-                _LOGGER.debug("Stream created")
 
         return self._stream
 
     def _reset_stream(self) -> None:
         """Safely reset UDP stream if it gets into a bad state."""
         _LOGGER.debug("Resetting stream for %s", self.ip_addr)
+        self._close_stream()
 
+    def _close_stream(self) -> None:
+        """Close the stream without a log line, for the normal end of a request."""
         if self._stream is not None:
             try:
                 self._stream.close()
@@ -75,7 +79,7 @@ class GreeUdpTransport(GreeBaseTransport):
                 # when connecting, perform a targeted scan so the device can respond to the consecutive bind request
                 # if this fails, the device probably does not support local connections
                 await self.request_json(
-                    "", {"t": "scan"}, get_cipher(EncryptionVersion.V1)
+                    "", {"t": "scan"}, get_cipher(EncryptionVersion.V1), mac_device=None
                 )
             except GreeError:
                 self._reset_stream()
@@ -102,8 +106,14 @@ class GreeUdpTransport(GreeBaseTransport):
         json_str: str,
         max_attempts: int | None = None,
         timeout: float | None = None,
+        mac_device: str | None = None,
+        is_reply: Callable[[str], bool] | None = None,
     ) -> str:
-        """Send one request and wait for the reply, retrying up to max_attempts."""
+        """Send one request and wait for the reply, retrying up to max_attempts.
+
+        The socket talks to one device only, so mac_device and is_reply are
+        ignored.
+        """
         attempts = max_attempts or self.max_retries
         wait = timeout or self.timeout
         last_error: Exception | None = None
@@ -135,6 +145,9 @@ class GreeUdpTransport(GreeBaseTransport):
                     self._reset_stream()
 
                 else:
+                    # A fresh socket per request: a VRF gateway answers only
+                    # the first request per client port (issue 545)
+                    self._close_stream()
                     return received_data.decode()
 
                 # Apply backoff before retrying

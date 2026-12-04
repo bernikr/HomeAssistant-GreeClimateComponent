@@ -81,7 +81,7 @@ and says what to report.
 | `test_payloads.py` | The pack builders, `gree_extract_macs`, `redact_str`, `chunked` |
 | `test_helpers.py` | Temperature and humidity math, `TempOffsetResolver`, pack wrapping |
 | `test_transport_udp.py` | Retries, backoff, the split of a command when batching is off |
-| `test_transport_mqtt.py` | Topics, matching a response to its request, pushed status |
+| `test_transport_mqtt.py` | Topics, matching a response to its request, pushed status, a cloud bind that sends one V1 request |
 | `test_discovery_local.py` | Scan, silence, several devices, the listen window, broken replies |
 | `test_discovery_vrf.py` | A gateway with sub-devices: the three request forms, joining their lists, both reply shapes, gateways side by side |
 | `test_discovery_merge.py` | Cloud discovery and merging it with the local list |
@@ -93,9 +93,10 @@ and says what to report.
 | `config_flow/test_reconfigure.py` | The reconfigure menu: finish at once, rediscover with and without new units, edit with and without a new bind, remove, a local-only entry, a VRF host change, closing the flow after a login |
 | `config_flow/test_registry_lookup.py` | `get_device_by_identifier` finds only the device of its own config entry |
 | `config_flow/test_compressor.py` | Compressor entities with and without compressor data and with and without the feature Compressor Running, disabled by default and in the Diagnostic category, the outdoor sensor of a new and an existing device, `hvac_action`, the repair issue `compressor_frequency_zero` |
+| `config_flow/test_auto_switches.py` | Auto Display Light and Auto X-Fan switches: restoring or turning them off leaves the unit's Display Light and X-Fan unchanged |
 | `config_flow/test_translations.py` | Every config flow key, exception and sensor name has a text in every language; every language has exactly the keys and placeholders of `en` |
 
-530 tests in all, protocol and config flow together (HA 2026.11.1, November 2026). The protocol tests cover about 94 percent of `aiogree/`.
+606 tests in all, protocol and config flow together (HA 2026.11.1, December 2026). The protocol tests cover about 94 percent of `aiogree/`.
 One config flow test is a strict `xfail`: it shows a known defect and starts to
 fail as soon as the defect is fixed, so the marker gets removed with the fix.
 Check the coverage of the day with:
@@ -287,3 +288,25 @@ Ruff is pinned to one exact version, in `lint.yml` and in `requirements_test.txt
 
 CI does not run pylint or mypy. They need the Home Assistant core checkout in
 `.ha-core`, which only the devcontainer has. Run both yourself before you push.
+
+## Link an issue to a pull request
+
+Write `/link #123` as a comment on a pull request. `link-issue.yml` then adds
+`Fixes #123` to the description, so GitHub shows the issue under
+"Development" and closes it when the pull request is merged into `master`.
+Linking by hand needs write access; this command also works for the triage
+role, so a reviewer can link an issue on someone else's pull request.
+
+- Only people with the triage role or higher can use it. For anyone else the
+  workflow does nothing and does not reply.
+- The first line must be exactly `/link 123` or `/link #123`. The number must
+  be an open or closed issue in this repository, not a pull request.
+- The workflow replies with what it did. For a pull request into another
+  branch than `master` it still adds the line, but GitHub does not link or
+  close the issue by itself. Link it by hand under "Development".
+- To remove the link, edit the description and delete the `Fixes` line.
+  Only the author and people with write access can do that.
+
+The workflow never checks out or runs code from the pull request, because an
+`issue_comment` workflow runs with this repository's token, also on pull
+requests from forks.
