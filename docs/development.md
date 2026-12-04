@@ -81,22 +81,25 @@ and says what to report.
 | `test_payloads.py` | The pack builders, `gree_extract_macs`, `redact_str`, `chunked` |
 | `test_helpers.py` | Temperature and humidity math, `TempOffsetResolver`, pack wrapping |
 | `test_transport_udp.py` | Retries, backoff, the split of a command when batching is off |
-| `test_transport_mqtt.py` | Topics, matching a response to its request, pushed status, a cloud bind that sends one V1 request |
+| `test_transport_mqtt.py` | Topics, matching a response to its request, the reply check against late copies, the settle window for a reply that is the same as a recent one (the real reply wins, also against a copy from two requests back, the held one after the delay, none held after the window, no late completion after a timeout, cancel or disconnect), pushed status, a cloud bind that sends one V1 request |
 | `test_discovery_local.py` | Scan, silence, several devices, the listen window, broken replies |
 | `test_discovery_vrf.py` | A gateway with sub-devices: the three request forms, joining their lists, both reply shapes, gateways side by side |
 | `test_discovery_merge.py` | Cloud discovery and merging it with the local list |
 | `test_cloud_api.py` | Login, homes, devices, duplicates, firmware info |
 | `test_device_state.py` | Reads, pending values, held values and their TTL, what counts as supported, pruning |
 | `test_device_api_client.py` | Bind and its log levels, the column probe, diagnostic sweeps and the canary, listeners, one bind shared by the sub-units of a controller |
-| `test_device.py` | The poll cycle and the rules between features |
+| `test_device.py` | The poll cycle, the second status read at bind over the cloud, a copy of an empty info sweep reply at bind (replay of a 5.0.9 log), and the rules between features |
 | `config_flow/test_setup.py` | The user flow with cloud and LAN, closing it after the login, the YAML import and why it refuses reconfigure, reauth after the broker refuses the token |
 | `config_flow/test_reconfigure.py` | The reconfigure menu: finish at once, rediscover with and without new units, edit with and without a new bind, remove, a local-only entry, a VRF host change, closing the flow after a login |
 | `config_flow/test_registry_lookup.py` | `get_device_by_identifier` finds only the device of its own config entry |
 | `config_flow/test_compressor.py` | Compressor entities with and without compressor data and with and without the feature Compressor Running, disabled by default and in the Diagnostic category, the outdoor sensor of a new and an existing device, `hvac_action`, the repair issue `compressor_frequency_zero` |
 | `config_flow/test_auto_switches.py` | Auto Display Light and Auto X-Fan switches: restoring or turning them off leaves the unit's Display Light and X-Fan unchanged |
 | `config_flow/test_translations.py` | Every config flow key, exception and sensor name has a text in every language; every language has exactly the keys and placeholders of `en` |
+| `config_flow/test_config_schema.py` | The `gree_custom:` YAML schema: the shipped `manual-configuration.yaml`, the defaults of a minimal device, the VRF MAC forms, and the blocks it refuses |
+| `config_flow/test_migration_convert.py` | The 4.x to 5.0 conversion in `migration.py`: defaults left out, swing modes by wire value, the VRF key, the unique ID map and the generated YAML block |
+| `config_flow/test_legacy_entries_repair.py` | The repair issue `legacy_entries` and its fix flow: which disabled 4.x entries it offers and removes, and which it keeps (an enabled entry, a device that did not move, an entry a YAML device needs, the built-in `gree` entry, an installed 4.x folder) |
 
-606 tests in all, protocol and config flow together (HA 2026.11.1, December 2026). The protocol tests cover about 94 percent of `aiogree/`.
+763 tests in all, protocol and config flow together (HA 2026.11.1, December 2026). The protocol tests cover about 94 percent of `aiogree/`.
 One config flow test is a strict `xfail`: it shows a known defect and starts to
 fail as soon as the defect is fixed, so the marker gets removed with the fix.
 Check the coverage of the day with:
@@ -110,7 +113,8 @@ That needs `pytest-cov`, which is not a dependency of the suite.
 ### What is not covered yet
 
 The entities, the poll cycle of the coordinator, the services, the DHCP step
-and the migration from 4.x. The config flow tests set entries up and unload
+and the migration steps from 4.x that move entities and entries (the conversion
+of the config and the removal of old entries by the repair are covered). The config flow tests set entries up and unload
 them, so the entities are created, but no test checks what they show.
 
 So a green suite does not mean a change is safe. Say in the PR what else you
@@ -176,11 +180,20 @@ none of that.
 - `tests/fakes/mqtt.py` has `FakeMqttClient`. This is the one place where the
   wire is replaced, because MQTT needs a broker. Everything above the broker is
   still the shipped code. `FakeMqttBroker` in the same file answers each
-  request with a `FakeGreeDevice`, and can refuse the login.
+  request with a `FakeGreeDevice`, and can refuse the login. Its
+  `send_before()` sends an extra reply once, right before the reply to the
+  first request that matches. That is how the cloud delivers a late copy of an
+  earlier reply. `send_before()` encrypts a dict again, so its reply need not
+  be the same string as a real one. `send_copy_before()` sends an earlier
+  reply of the device again, byte for byte, from `sent_replies`. Use it where
+  the copy must have the same encrypted `pack`, as for the settle window of
+  the transport. `FakeMqttBroker` calls the device directly, so the keywords
+  that work on the UDP socket, such as `reply_delay` and `ignore_first`, do
+  nothing over MQTT.
 
 A new failure mode is a new keyword on `FakeGreeDevice`, not a new class. The
 ones that exist are `answer_scan`, `answer_bind`, `scan_delay`, `reply_delay`,
-`max_columns`, `unsupported_props`, `ignored_props`, `ignore_first`, `drop_after`, `raw_reply`,
+`max_columns`, `silent_above`, `unsupported_props`, `ignored_props`, `ignore_first`, `drop_after`, `raw_reply`,
 `reply_key`, `answer_status`, `scan_info`, `stale_reads_after_cmd` and
 `apply_commands`. There is also `rotate_key()`, for a device that hands out a
 new session key, and `catch_up()`, which ends the stale reads at once.
@@ -209,6 +222,12 @@ prop, and a device that goes quiet part way.
   that says nothing, and a bind runs up to six of them. Shorten it with
   `monkeypatch.setattr(device_api_client, "PROBE_TIMEOUT", 0.2)` in a test
   about a silent unit.
+- **The MQTT settle window.** The fake device sends the same reply to the same
+  request, so a bind over `FakeMqttBroker` holds a reply a few times. The
+  autouse fixture `fast_mqtt_settle` in `tests/conftest.py` sets
+  `_SETTLE_DELAY` to 0.05 s. The config flow tests import the component as a
+  second copy of the module, so their env fixture sets it there too. A test
+  about the wait itself sets its own `_SETTLE_DELAY` or `_COPY_WINDOW`.
 - **Log assertions.** The `gree_logs` fixture records log lines and any line
   that cannot be formatted. Standard logging swallows a formatting error, so a
   test that only reads the text of a log line would miss it. The fixture is

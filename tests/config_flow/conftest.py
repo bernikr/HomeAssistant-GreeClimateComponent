@@ -57,7 +57,7 @@ from homeassistant.const import CONF_DISCOVERY, CONF_EMAIL, CONF_PASSWORD, CONF_
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType, section
 from homeassistant.helpers import device_registry as dr
-from tests.conftest import RecordingHandler
+from tests.conftest import FAST_SETTLE_DELAY, RecordingHandler
 from tests.fakes.cloud import USER_ID, FakeGreeCloud, cloud_device
 from tests.fakes.device import FakeGreeDevice
 from tests.fakes.mqtt import BrokerClient, FakeMqttBroker
@@ -72,7 +72,7 @@ DISCOVERY_PORT = 7000
 MAC_A = "c03937a10001"
 MAC_B = "c03937b20002"
 MAC_C = "c03937c30003"
-NAMES = {MAC_A: "Woonkamer", MAC_B: "Slaapkamer", MAC_C: "Zolder"}
+NAMES = {MAC_A: "Woonkamer", MAC_B: "Slaapkamer", MAC_C: "Attic"}
 KEYS = {MAC_A: "KeyA4f9Qz7Lm2Wx1", MAC_B: "KeyB8d3Rt6Yn0Pv5", MAC_C: "KeyC2s7Hj4Gk9Bq3"}
 
 CLOUD_LOGIN = {
@@ -219,6 +219,11 @@ async def gree(
 
     broker = FakeMqttBroker()
     monkeypatch.setattr(transport_mqtt.aiomqtt, "Client", broker.client)
+    # The component is a second copy of the module, next to the "aiogree" one
+    # that tests/conftest.py makes fast. See fast_mqtt_settle there.
+    monkeypatch.setattr(
+        transport_mqtt, "_SETTLE_DELAY", FAST_SETTLE_DELAY, raising=False
+    )
 
     env = GreeEnv(hass=hass, cloud=cloud, broker=broker, reserve_ips=loopback_ips)
 
