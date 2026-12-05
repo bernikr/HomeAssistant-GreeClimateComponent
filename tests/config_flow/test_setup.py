@@ -13,6 +13,11 @@ import logging
 from aiomqtt.exceptions import MqttConnectError, MqttError
 import pytest
 
+from custom_components.gree_custom import (
+    ISSUE_DEVICE_CONNECTION_FAILED,
+    create_device_connection_issue,
+    helpers as gree_helpers,
+)
 from custom_components.gree_custom.config_schema import CONFIG_SCHEMA
 from custom_components.gree_custom.const import (
     CONF_CLOUD,
@@ -23,6 +28,7 @@ from custom_components.gree_custom.const import (
     CONF_DEVICES,
     CONF_EXTRA_SCAN_HOSTS,
     CONF_MAC_CONTROLLER_CLOUD,
+    CONF_MAX_ONLINE_ATTEMPTS,
     CONFENTRY_ID_LOCAL_ONLY,
     DOMAIN,
 )
@@ -34,9 +40,16 @@ from homeassistant.config_entries import (
     ConfigEntry,
     ConfigEntryState,
 )
-from homeassistant.const import CONF_DISCOVERY, CONF_HOST, CONF_NAME, CONF_PORT
+from homeassistant.const import (
+    CONF_DISCOVERY,
+    CONF_HOST,
+    CONF_NAME,
+    CONF_PORT,
+    CONF_TIMEOUT,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 from tests.config_flow.conftest import (
     CLOUD_LOGIN,
@@ -45,6 +58,7 @@ from tests.config_flow.conftest import (
     MAC_B,
     MAC_C,
     GreeEnv,
+    add_entry,
     binds,
     registry_device,
     start_reconfigure,
@@ -172,6 +186,52 @@ async def test_a_cloud_only_bind_logs_no_error(
     finally:
         hass.config_entries.flow.async_abort(result["flow_id"])
         await hass.async_block_till_done()
+
+
+def shorten_the_bind_wait(hass: HomeAssistant, entry: ConfigEntry, mac: str) -> None:
+    """Make the bind of one unit give up fast, as a switched-off unit does."""
+    data = copy.deepcopy(dict(entry.data))
+    local = data[CONF_DEVICES][mac][CONF_DEVICE_CONNECTION][
+        CONF_DEVICE_CONNECTION_LOCAL
+    ]
+    local[CONF_TIMEOUT] = 0.2
+    local[CONF_MAX_ONLINE_ATTEMPTS] = 1
+    hass.config_entries.async_update_entry(entry, data=data)
+
+
+async def test_a_device_that_does_not_answer_raises_no_repair(
+    hass: HomeAssistant,
+    gree: GreeEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    component_logs: RecordingHandler,
+) -> None:
+    """A unit that is switched off is expected, so it raises no repair issue.
+
+    The unit is unplugged for months. At the next start it does not answer,
+    the other unit still loads, an old repair issue goes away, and one warning
+    tells why the unit is missing.
+    """
+    host_a = await gree.start_udp(gree.devices[MAC_A])
+    host_b = await gree.start_udp(gree.devices[MAC_B])
+    entry = await add_entry(hass, ["local"], [MAC_A, MAC_B], [host_a, host_b])
+
+    gree.devices[MAC_B].close()
+    shorten_the_bind_wait(hass, entry, MAC_B)
+    monkeypatch.setattr(gree_helpers, "DEFAULT_DISCOVERY_TIMEOUT", 0.1)
+
+    create_device_connection_issue(hass, entry.entry_id, MAC_B, "Slaapkamer")
+    issue_id = f"{ISSUE_DEVICE_CONNECTION_FAILED}_{entry.entry_id}_{MAC_B}"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
+
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert set(entry.runtime_data) == {MAC_A}
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+    assert any(
+        f"Device {MAC_B} did not answer" in line for line in component_logs.warnings()
+    )
 
 
 def yaml_device(host: str, port: int, name: str) -> dict:

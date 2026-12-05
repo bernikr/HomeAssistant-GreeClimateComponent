@@ -275,9 +275,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: GreeConfigEntry) -> bool
                 translation_domain=DOMAIN, translation_key="bad_credentials"
             ) from err
         except GreeConnectionError:
-            if not await try_find_new_ip(hass, device, entry):
-                _LOGGER.exception("Error setting up device %s", mac)
-                create_device_connection_issue(hass, entry.entry_id, mac, name)
+            # A unit that is switched off does not answer. That is normal for a
+            # unit that is unplugged for months, so setup goes on with the
+            # other devices and no repair issue is raised. The unit is set up
+            # again at the next start or reload, when it answers.
+            await try_find_new_ip(hass, device, entry)
+            delete_device_connection_issue(hass, entry.entry_id, mac)
+            _LOGGER.warning(
+                "Device %s did not answer during setup. It is not set up until"
+                " the entry is reloaded",
+                mac,
+            )
         except Exception as err:
             _LOGGER.exception("Error setting up device %s", mac)
             create_device_connection_issue(hass, entry.entry_id, mac, name)

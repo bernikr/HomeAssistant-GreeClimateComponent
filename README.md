@@ -4,9 +4,10 @@
 > a local poll uses at most two attempts with a two-second reply timeout (one
 > attempt while the unit is known offline or has not been confirmed online yet)
 > instead of the configured retry budget, an expected offline unit logs one
-> warning instead of one per poll, and that single-attempt liveness poll never
-> logs an error, not even while the module is still booting. Commands still use
-> the configured budget.
+> warning instead of one per poll, that single-attempt liveness poll never
+> logs an error, not even while the module is still booting, and a unit that is
+> switched off at startup raises no repair issue. Commands still use the
+> configured budget.
 > Tags keep the upstream version plus a patch revision (`5.0.3.1`). A scheduled
 > workflow merges each upstream release and publishes the matching fork release.
 

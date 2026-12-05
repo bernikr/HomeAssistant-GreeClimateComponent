@@ -36,12 +36,14 @@ The integration raises repair issues under **Settings** > **System** > **Repairs
 
 | Issue | Meaning | What to do |
 |---|---|---|
-| Device connection failed | The device did not answer during setup of the entry. | Work through the time out checks above. The issue clears when the device answers again. |
+| Device connection failed | Setup of the entry failed with an error that is not a time out. | Check the log for the error. Home Assistant retries the setup, and the issue clears when it succeeds. A device that only does not answer raises no issue, see below. |
 | YAML import failed | An item in the `gree_custom:` block could not be imported. The text says why. | Fix the YAML and restart. Common causes: a device that is already in another entry, a wrong MAC, a failed cloud login. |
 | Update your Gree configuration from 4.x | Devices still come from the 4.x `gree:` block, or from 4.x UI entries while YAML manages the local devices. They work. | Comment out the `gree:` block, paste the block from the issue into `configuration.yaml` and restart. See [Legacy gree: block](configuration.md#legacy-gree-block). |
 | Remove the old Gree 4.x files | The folder `custom_components/gree` from 4.x is still installed. The old 4.x entries are disabled. | Delete the folder and restart. The old entries stay disabled. |
 | Remove the old Gree 4.x config entries | Your devices run on this integration, and the 4.x folder is gone. The old 4.x entries are still kept, disabled. | Select **Submit** in the issue to remove them. |
 | Reauthentication required | The device refused the key exchange, or the cloud session is no longer valid and a login with the stored account details failed too. | For a cloud account, log in again. Check the password first, if you changed it. The log line `Gree Cloud refused the MQTT connection` shows the reason the broker gave. For a local device, check the key. See [encryption-key.md](encryption-key.md). |
+
+A device that does not answer during setup raises no repair issue. Setup goes on with the other devices, and the log gets one warning. That keeps an expected absence quiet, for example a unit that is switched off for the winter. The device is set up again at the next start or reload, when it answers.
 
 ## Messages in the setup flow
 

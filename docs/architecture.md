@@ -135,3 +135,5 @@ An entity is available when the last coordinator poll succeeded and the device c
 ## Recovery
 
 When a poll fails with `GreeConnectionError`, the coordinator runs `try_find_new_ip()`. That does a discovery broadcast, and if the device's MAC shows up with a new IP, the config entry is updated and the poll is retried once.
+
+A unit that does not answer the bind at setup does not stop the entry. Setup goes on with the other units, `try_find_new_ip()` still runs so a unit with a new IP is saved for the next start, a warning goes to the log, and no repair issue is raised. An absent unit is expected when it is switched off for months. The unit is set up again at the next start or reload, when it answers.
