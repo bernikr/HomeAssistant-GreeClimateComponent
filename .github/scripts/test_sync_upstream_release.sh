@@ -80,6 +80,14 @@ EOF
 printf '{\n  "domain": "gree_custom",\n  "version": "5.0.4",\n  "documentation": "https://github.com/upstream/repo"\n}\n' \
   >"$TMP/upstream-src/custom_components/gree_custom/manifest.json"
 printf 'frame 5.0.4\n' >"$TMP/upstream-src/code.txt"
+mkdir -p "$TMP/upstream-src/docs"
+cat >"$TMP/upstream-src/docs/architecture.md" <<'EOF'
+# Architecture
+
+## Recovery
+
+When a poll fails, the coordinator tries again.
+EOF
 git -C "$TMP/upstream-src" add .
 git -C "$TMP/upstream-src" -c user.name=upstream -c user.email=upstream@example.com \
   commit -qm 'Release 5.0.4'
@@ -95,7 +103,17 @@ git -C "$TMP/work" config user.email test@example.com
 # Put the automation and the fork files on fork master.
 mkdir -p "$TMP/work/.github/scripts"
 cp "$SCRIPT" "$TMP/work/.github/scripts/sync_upstream_release.sh"
+cp "$SCRIPT_DIR/resolve_markdown_conflict.py" "$TMP/work/.github/scripts/"
 chmod +x "$TMP/work/.github/scripts/sync_upstream_release.sh"
+cat >"$TMP/work/docs/architecture.md" <<'EOF'
+# Architecture
+
+## Recovery
+
+When a poll fails, the coordinator tries again.
+
+A unit that does not answer at setup raises no repair issue.
+EOF
 cat >"$TMP/work/README.md" <<'EOF'
 > **This is a fork.** The fork keeps its own README.
 
@@ -132,6 +150,13 @@ Upstream text.
 EOF
 manifest 5.0.5 "https://github.com/hass-gree/gree-climate"
 printf 'frame 5.0.5\n' >"$TMP/upstream-src/code.txt"
+cat >"$TMP/upstream-src/docs/architecture.md" <<'EOF'
+# Architecture
+
+## Recovery
+
+When a poll fails, the coordinator tries again. A failed command is retried the same way.
+EOF
 mkdir -p "$TMP/upstream-src/.github/workflows"
 cat >"$TMP/upstream-src/.github/workflows/fork.yml" <<'EOF'
 name: Upstream
@@ -152,6 +177,7 @@ cd "$TMP/work"
 "$SCRIPT" | tee "$TMP/run1.log"
 
 grep -q 'README conflict as expected; keeping the fork README' "$TMP/run1.log"
+grep -q 'Markdown conflict as expected; kept both the fork and upstream text in docs/architecture.md.' "$TMP/run1.log"
 grep -qF "Workflow conflict as expected; keeping the fork's .github/workflows/fork.yml" "$TMP/run1.log"
 grep -qF "Leaving out upstream .github/workflows/link-issue.yml" "$TMP/run1.log"
 grep -qx '5.0.5.1' "$STATE/releases.log"
@@ -166,6 +192,8 @@ fi
 [[ "$(git -C "$TMP/fork.git" show master:custom_components/gree_custom/manifest.json | jq -r .version)" == '5.0.5.1' ]]
 [[ "$(git -C "$TMP/fork.git" show master:custom_components/gree_custom/manifest.json | jq -r .documentation)" == 'https://github.com/test/fork' ]]
 git -C "$TMP/fork.git" show master:code.txt | grep -qx 'frame 5.0.5'
+[[ "$(git -C "$TMP/fork.git" show master:docs/architecture.md)" == *"A failed command is retried the same way."* ]]
+[[ "$(git -C "$TMP/fork.git" show master:docs/architecture.md)" == *"A unit that does not answer at setup raises no repair issue."* ]]
 
 echo '== upstream conflicts outside the fork files: fail before pushing =='
 release_json 5.0.6

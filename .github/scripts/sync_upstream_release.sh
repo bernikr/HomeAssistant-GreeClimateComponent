@@ -15,6 +15,8 @@
 
 set -euo pipefail
 
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
 UPSTREAM_REPOSITORY="${UPSTREAM_REPOSITORY:-RobHofmann/HomeAssistant-GreeClimateComponent}"
 UPSTREAM_GIT_URL="${UPSTREAM_GIT_URL:-https://github.com/${UPSTREAM_REPOSITORY}.git}"
 REPOSITORY="${GITHUB_REPOSITORY:-}"
@@ -145,10 +147,11 @@ else
   # fork build version and its links, the README carries the fork banner and its
   # own links, and the workflow files cannot be pushed with the workflow token.
   # Upstream touches all three in a release, so a conflict in exactly these files
-  # is expected. Take upstream's manifest and let set_manifest apply the fork
-  # fields, keep the fork README and workflow files, then commit once: master
-  # gets one merge commit per upstream release instead of restore + merge +
-  # release.
+  # is expected. Markdown docs also get local notes, and upstream edits next to
+  # them can conflict; keep both sides when the paragraph changes do not
+  # overlap. Take upstream's manifest and let set_manifest apply the fork fields,
+  # keep the fork README and workflow files, then commit once: master gets one
+  # merge commit per upstream release instead of restore + merge + release.
   log "Merging upstream $upstream_tag into master."
   if ! git merge --no-commit --no-ff "$upstream_commit"; then
     mapfile -t conflicted < <(git diff --name-only --diff-filter=U)
@@ -176,6 +179,16 @@ else
             git rm -q --cached -- "$path"
             rm -f -- "$path"
           fi
+          ;;
+        *.md)
+          git checkout --conflict=diff3 -- "$path"
+          if ! python3 "$SCRIPT_DIR/resolve_markdown_conflict.py" "$path"; then
+            git merge --abort 2>/dev/null || true
+            log "Unexpected merge failure; conflicted path: $path"
+            die "could not merge upstream $upstream_tag cleanly; resolve this on master and rerun the workflow"
+          fi
+          log "Markdown conflict as expected; kept both the fork and upstream text in ${path}."
+          git add -- "$path"
           ;;
         *)
           git merge --abort 2>/dev/null || true
