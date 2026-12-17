@@ -102,11 +102,14 @@ State lives in `DeviceState`, one per device.
 - `pending` is what we want to send next. `set()` writes here. Reads check `pending` first, then `held`, then `raw`.
 - `held` is what was sent in the last commands to a VRF sub-unit and is not confirmed by the gateway yet. A hold ends when the device reports the sent value, or after 8 s. See [protocol.md](protocol.md#stale-state-after-a-command).
 - `push_device_status()` sends the pending values in one command, moves them to `held`, and then refreshes `raw`.
+- When the command fails, `push_device_status()` drops the sent values from `pending` and raises. The entities then show what the unit reports, and the failed values do not ride along in the next command (issue 633). A value set while the command was on its way is newer, so it stays (`DeviceState.drop_pending()`).
+- One push runs at a time for each device. A push that starts while another one waits on the unit waits for it, and then sends only what is still pending. Without that, the second push copied the values of the first one, for example Quiet 2 during the Quiet fallback, and failed with them (PR 664).
 - `info` holds the `InfoProp` values as strings.
 - `unknown` holds columns the device sent that we do not know. They show up in diagnostics.
 - `supports(prop)` is true only if the prop is in `raw` and in the capability list. The beeper is never in `raw`, so it only needs the capability list.
 - `detects(prop)` is true if the device answered the prop at bind, whatever the capability list. The beeper is always detected.
 - `polled_properties` is the list that goes out on every poll. It only shrinks.
+- Push-only props (`_push_only_props`) are not polled, but are taken from a status the device sends on its own. `accept_pushed(prop)` moves a prop there from the poll list. They count as detected, and `apply_capabilities()` gates them like polled props. Only `ElcAll` uses this, on a unit that answers `ElcEn=1` over a transport that delivers pushes. See [protocol.md](protocol.md#energy-metering).
 
 ## Detection and capabilities
 
@@ -134,6 +137,6 @@ An entity is available when the last coordinator poll succeeded and the device c
 
 ## Recovery
 
-When a poll fails with `GreeConnectionError`, the coordinator runs `try_find_new_ip()`. That does a discovery broadcast, and if the device's MAC shows up with a new IP, the config entry is updated and the poll is retried once.
+When a poll fails with `GreeConnectionError`, the coordinator runs `try_find_new_ip()`. That does a discovery broadcast, and if the device's MAC shows up with a new IP, the config entry is updated and the poll is retried once. A failed command is retried the same way: `GreeCoordinator.push_device_status()` first calls `GreeDevice.requeue_failed_values()`, because the failed push dropped its values from `pending`.
 
 A unit that does not answer the bind at setup does not stop the entry. Setup goes on with the other units, `try_find_new_ip()` still runs so a unit with a new IP is saved for the next start, a warning goes to the log, and no repair issue is raised. An absent unit is expected when it is switched off for months. The unit is set up again at the next start or reload, when it answers.

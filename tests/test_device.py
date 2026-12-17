@@ -12,8 +12,11 @@ is bound.
 # A test takes a fixture as an argument with the same name. That is the
 # pytest pattern, not shadowing.
 
+import asyncio
+import base64
 from collections.abc import AsyncIterator
-from typing import Any
+import json
+from typing import Any, override
 
 from aiogree import device_api_client, transport_mqtt
 from aiogree.api import (
@@ -29,6 +32,7 @@ from aiogree.api import (
     TemperatureUnits,
     VerticalSwingMode,
 )
+from aiogree.cipher import GCM_ADD, CipherBase, CipherV2, EncryptionVersion
 from aiogree.cloud_api import CLOUD_SERVERS, GreeRegion
 from aiogree.device import GreeDevice
 from aiogree.errors import (
@@ -283,6 +287,71 @@ async def test_an_info_reply_with_a_value_missing_still_binds(
         await transport.disconnect()
 
 
+BC_PLACEHOLDER = "<bc: sixteen 0xFF bytes>"
+
+
+class NonUtf8InfoReplyDevice(FakeGreeDevice):
+    """A V2 unit whose device-info reply holds 16 0xFF bytes in "bc" (issue 677).
+
+    Seen on firmware 3.73, protocol 2.0.0, next to the same bytes in the scan
+    reply. The component's cipher only encrypts text, so this fake encrypts
+    the raw bytes itself.
+    """
+
+    @override
+    def _wrap(self, pack: dict[str, Any], cipher: CipherBase) -> dict[str, Any]:
+        """Encrypt a pack that holds the placeholder with 0xFF bytes in its place."""
+        text = json.dumps(pack)
+        if BC_PLACEHOLDER not in text or not isinstance(cipher, CipherV2):
+            return super()._wrap(pack, cipher)
+
+        raw = text.encode().replace(BC_PLACEHOLDER.encode(), b"\xff" * 16)
+        encryptor = cipher._create_cipher().encryptor()  # noqa: SLF001
+        encryptor.authenticate_additional_data(GCM_ADD)
+        encrypted = encryptor.update(raw) + encryptor.finalize()
+        envelope = super()._wrap(pack, cipher)
+        envelope["pack"] = base64.b64encode(encrypted).decode()
+        envelope["tag"] = base64.b64encode(encryptor.tag).decode()
+        return envelope
+
+
+async def test_an_info_reply_with_bytes_that_are_not_utf8_still_binds(
+    gree_logs: RecordingHandler,
+) -> None:
+    """The device-info reply of a V2 unit can hold 0xFF bytes in "bc" (issue 677).
+
+    The bad bytes become U+FFFD, the other info columns keep their values, and
+    the device does not fall back to asking one column at a time.
+    """
+    unit = NonUtf8InfoReplyDevice(encryption_version=EncryptionVersion.V2)
+    unit.values.update(LIVE_VALUES)
+    unit.values[InfoProp.BC.value] = BC_PLACEHOLDER
+    await unit.start()
+    try:
+        device, transport = await bind(unit)
+        try:
+            assert device.is_bound
+            assert device._state.info[InfoProp.BC] == "\ufffd" * 16  # noqa: SLF001
+            assert device.firmware_version == "3.75 (Protocol: 1.2.1)"
+
+            info_requests = [
+                pack["cols"]
+                for pack in unit.packs
+                if pack.get("t") == "status" and InfoProp.HID.value in pack["cols"]
+            ]
+            assert len(info_requests) == 1
+            replaced = [
+                record
+                for record in gree_logs.records
+                if "is not valid UTF-8" in record.getMessage()
+            ]
+            assert len(replaced) == 1
+        finally:
+            await transport.disconnect()
+    finally:
+        unit.close()
+
+
 async def test_only_the_sensor_that_reports_is_kept(unit: FakeGreeDevice) -> None:
     """A unit exposes the same sensor under several names, most of them zero."""
     device, transport = await bind(unit)
@@ -322,6 +391,38 @@ async def test_the_room_temperature_falls_back_to_envtem(
         assert device.indoors_temperature_c == 24
         assert device.supports_property(GreeProp("EnvTem"))
         assert not device.supports_property(GreeProp("TemSen"))
+    finally:
+        await transport.disconnect()
+
+
+async def test_a_temsen_that_cannot_be_the_room_gives_way_to_envtem(
+    unit: FakeGreeDevice,
+) -> None:
+    """A unit that answers TemSen with a constant 8 shows EnvTem.
+
+    Seen on a U-WB05RT13V1.45 module: TemSen is always 8, EnvTem is the room.
+    """
+    unit.values.update({"TemSen": 8, "EnvTem": 67})
+    device, transport = await bind(unit)
+
+    try:
+        assert device.indoors_temperature_c == 27
+        assert device.supports_property(GreeProp("EnvTem"))
+        assert not device.supports_property(GreeProp("TemSen"))
+    finally:
+        await transport.disconnect()
+
+
+async def test_a_low_temsen_without_the_offset_is_kept(
+    unit: FakeGreeDevice,
+) -> None:
+    """Both columns without the offset can be low, so TemSen stays."""
+    unit.values.update({"TemSen": 18, "EnvTem": 19})
+    device, transport = await bind(unit)
+
+    try:
+        assert device.indoors_temperature_c == 18
+        assert device.supports_property(GreeProp("TemSen"))
     finally:
         await transport.disconnect()
 
@@ -843,6 +944,94 @@ async def test_a_poll_that_gets_no_answer_raises(
         await bound.fetch_device_status()
 
 
+def command_values(unit: FakeGreeDevice) -> list[dict[str, int]]:
+    """Return the values of every command the unit got, in order."""
+    return [
+        dict(zip(pack["opt"], pack["p"], strict=True))
+        for pack in unit.packs
+        if pack.get("t") == "cmd"
+    ]
+
+
+async def test_a_failed_command_leaves_nothing_pending(
+    unit: FakeGreeDevice, bound: GreeDevice
+) -> None:
+    """The entities show what the unit reports, not the value that failed."""
+    unit.silent_cmd_values = {GreeProp.POWER.value: {0}}
+    bound.set_power_mode(False)
+
+    with pytest.raises(GreeConnectionError):
+        await bound.push_device_status()
+
+    assert bound.gather_diagnostics()["state_pending"] == {}
+    assert bound.power_mode is True
+
+
+async def test_a_failed_command_does_not_ride_along_in_the_next_one(
+    unit: FakeGreeDevice, bound: GreeDevice
+) -> None:
+    """The next command only holds its own change, so it is not refused too.
+
+    Seen in issue 633: once a command with Quiet failed, every later command
+    still held Quiet and got no answer either.
+    """
+    unit.silent_cmd_values = {GreeProp.FEAT_QUIET_MODE.value: {1, 2}}
+    bound.set_feature_quiet(True)
+    with pytest.raises(GreeConnectionError):
+        await bound.push_device_status()
+    unit.reset_record()
+
+    bound.set_power_mode(False)
+    await bound.push_device_status()
+
+    commands = command_values(unit)
+    assert len(commands) == 1
+    assert GreeProp.FEAT_QUIET_MODE.value not in commands[0]
+    assert GreeProp.FEAT_TURBO_MODE.value not in commands[0]
+    assert unit.values[GreeProp.POWER.value] == 0
+
+
+async def test_a_value_set_while_a_command_fails_is_kept(
+    unit: FakeGreeDevice, bound: GreeDevice
+) -> None:
+    """A newer value for the same prop is not the one that failed, so it stays."""
+    unit.silent_cmd_values = {GreeProp.POWER.value: {0}}
+    bound.set_power_mode(False)
+
+    push = asyncio.create_task(bound.push_device_status())
+    for _ in range(100):
+        if command_values(unit):
+            break
+        await asyncio.sleep(0.01)
+    assert command_values(unit), "the command never reached the unit"
+    bound.set_power_mode(True)
+
+    with pytest.raises(GreeConnectionError):
+        await push
+
+    assert bound.gather_diagnostics()["state_pending"] == {GreeProp.POWER.value: 1}
+
+
+async def test_the_values_of_a_failed_command_can_be_sent_again(
+    unit: FakeGreeDevice, bound: GreeDevice
+) -> None:
+    """The coordinator sends them again after it found a new IP address."""
+    unit.silent_cmd_values = {GreeProp.POWER.value: {0}}
+    bound.set_power_mode(False)
+    with pytest.raises(GreeConnectionError):
+        await bound.push_device_status()
+    unit.silent_cmd_values = {}
+    unit.reset_record()
+
+    bound.requeue_failed_values()
+    await bound.push_device_status()
+
+    commands = command_values(unit)
+    assert len(commands) == 1
+    assert commands[0][GreeProp.POWER.value] == 0
+    assert unit.values[GreeProp.POWER.value] == 0
+
+
 async def test_unbind(unit: FakeGreeDevice, bound: GreeDevice) -> None:
     """After an unbind the device is no longer available."""
     await bound.unbind_device()
@@ -1335,7 +1524,7 @@ async def test_the_plain_feature_switches(bound: GreeDevice) -> None:
 async def test_quiet_is_sent_as_the_app_sends_it(
     unit: FakeGreeDevice, bound: GreeDevice, on: bool, sent: int
 ) -> None:
-    """The Gree app sends Quiet 2. Many units ignore Quiet 1 (issue #491)."""
+    """The Gree app sends Quiet 2. On some units Quiet 1 does not make the unit quiet (issue #491)."""
     if not on:
         # Start from Quiet on, so turning it off is a real change.
         unit.values[GreeProp.FEAT_QUIET_MODE.value] = 2
@@ -1389,6 +1578,188 @@ async def test_quiet_off_leaves_turbo_alone(
     bound.set_feature_quiet(False)
 
     assert bound.feature_turbo is True
+
+
+async def test_a_unit_that_answers_quiet_2_gets_one_command(
+    unit: FakeGreeDevice, bound: GreeDevice
+) -> None:
+    """No fallback when the unit answers: Quiet 2 in a single command."""
+    unit.reset_record()
+
+    bound.set_feature_quiet(True)
+    await bound.push_device_status()
+
+    commands = command_values(unit)
+    assert len(commands) == 1
+    assert commands[0][GreeProp.FEAT_QUIET_MODE.value] == 2
+
+
+async def test_a_unit_that_only_answers_quiet_1_gets_quiet_1(
+    unit: FakeGreeDevice, bound: GreeDevice, gree_logs: RecordingHandler
+) -> None:
+    """The unit of issue 633 never answers Quiet 2, but answers and takes 1."""
+    unit.silent_cmd_values = {GreeProp.FEAT_QUIET_MODE.value: {2}}
+    unit.reset_record()
+
+    bound.set_feature_quiet(True)
+    await bound.push_device_status()
+
+    first, second = command_values(unit)
+    assert first[GreeProp.FEAT_QUIET_MODE.value] == 2
+    assert second[GreeProp.FEAT_QUIET_MODE.value] == 1
+    # Only Quiet changes: Tur and the beeper columns go along as they were.
+    quiet = GreeProp.FEAT_QUIET_MODE.value
+    assert {k: v for k, v in first.items() if k != quiet} == {
+        k: v for k, v in second.items() if k != quiet
+    }
+    assert unit.values[quiet] == 1
+    assert bound.feature_quiet is True
+    assert bound.gather_diagnostics()["state_pending"] == {}
+    assert any("takes Quiet 1" in line for line in gree_logs.warnings())
+
+    # The value is learned: the next time Quiet goes on, 1 goes in one command.
+    bound.set_feature_quiet(False)
+    await bound.push_device_status()
+    unit.reset_record()
+
+    bound.set_feature_quiet(True)
+    await bound.push_device_status()
+
+    commands = command_values(unit)
+    assert len(commands) == 1
+    assert commands[0][quiet] == 1
+
+
+async def test_a_command_sent_during_the_quiet_fallback_waits_for_it(
+    unit: FakeGreeDevice, bound: GreeDevice
+) -> None:
+    """A second push waits until the first one ends, so Quiet 2 is not copied.
+
+    Seen on the unit of issue 633 (PR 664): a temperature set 5 s after the
+    first quiet took Quiet 2 from pending, got no fallback and was lost.
+    """
+    quiet = GreeProp.FEAT_QUIET_MODE.value
+    unit.silent_cmd_values = {quiet: {2}}
+    unit.reset_record()
+
+    bound.set_feature_quiet(True)
+    first = asyncio.create_task(bound.push_device_status())
+    for _ in range(100):
+        if command_values(unit):
+            break
+        await asyncio.sleep(0.01)
+    assert command_values(unit), "the first command never reached the unit"
+
+    bound.set_target_temperature(17)
+    second = asyncio.create_task(bound.push_device_status())
+    await asyncio.gather(first, second)
+
+    commands = command_values(unit)
+    assert [command.get(quiet) for command in commands[:2]] == [2, 1]
+    assert len(commands) == 3
+    assert commands[2][GreeProp.TARGET_TEMPERATURE_1.value] == 17
+    assert commands[2].get(quiet) != 2
+    assert unit.values[GreeProp.TARGET_TEMPERATURE_1.value] == 17
+    assert unit.values[quiet] == 1
+    assert bound.gather_diagnostics()["state_pending"] == {}
+
+
+async def test_quiet_1_without_an_answer_learns_nothing(
+    unit: FakeGreeDevice, bound: GreeDevice
+) -> None:
+    """Both values go unanswered: the push fails and Quiet 2 stays."""
+    quiet = GreeProp.FEAT_QUIET_MODE.value
+    unit.silent_cmd_values = {quiet: {1, 2}}
+    unit.reset_record()
+
+    bound.set_feature_quiet(True)
+    with pytest.raises(GreeConnectionError):
+        await bound.push_device_status()
+
+    assert [command[quiet] for command in command_values(unit)] == [2, 1]
+    assert bound.gather_diagnostics()["state_pending"] == {}
+    assert bound.feature_quiet is False
+
+    # The fallback was tried once since the start, so it is not tried again.
+    unit.reset_record()
+    bound.set_feature_quiet(True)
+    with pytest.raises(GreeConnectionError):
+        await bound.push_device_status()
+
+    assert [command[quiet] for command in command_values(unit)] == [2]
+
+
+async def test_quiet_1_that_the_unit_does_not_take_learns_nothing(
+    unit: FakeGreeDevice, bound: GreeDevice, gree_logs: RecordingHandler
+) -> None:
+    """Quiet 1 is answered, but the read shows Quiet off: keep Quiet 2.
+
+    The command was answered, so the push itself does not fail.
+    """
+    quiet = GreeProp.FEAT_QUIET_MODE.value
+    unit.silent_cmd_values = {quiet: {2}}
+    unit.read_only_props = {quiet}
+    unit.reset_record()
+
+    bound.set_feature_quiet(True)
+    await bound.push_device_status()
+
+    assert [command[quiet] for command in command_values(unit)] == [2, 1]
+    assert bound.feature_quiet is False
+    assert not any("takes Quiet 1" in line for line in gree_logs.warnings())
+
+    unit.reset_record()
+    bound.set_feature_quiet(True)
+    with pytest.raises(GreeConnectionError):
+        await bound.push_device_status()
+
+    assert [command[quiet] for command in command_values(unit)] == [2]
+
+
+async def test_a_sub_unit_gets_no_quiet_fallback(
+    unit: FakeGreeDevice, bound_sub_unit: GreeDevice
+) -> None:
+    """The gateway answers the read from its cache, so it cannot confirm Quiet 1."""
+    quiet = GreeProp.FEAT_QUIET_MODE.value
+    unit.silent_cmd_values = {quiet: {2}}
+    unit.reset_record()
+
+    bound_sub_unit.set_feature_quiet(True)
+    with pytest.raises(GreeConnectionError):
+        await bound_sub_unit.push_device_status()
+
+    assert [command[quiet] for command in command_values(unit)] == [2]
+
+
+async def test_no_quiet_fallback_while_energy_saving_is_on(
+    unit: FakeGreeDevice, bound: GreeDevice
+) -> None:
+    """The unit ignores Quiet in Energy Saving, so the read cannot confirm 1.
+
+    The try runs once per start, so it must not be spent here: a later Quiet
+    outside Energy Saving still gets the fallback.
+    """
+    quiet = GreeProp.FEAT_QUIET_MODE.value
+    unit.silent_cmd_values = {quiet: {2}}
+    unit.values[GreeProp.FEAT_ENERGY_SAVING.value] = 1
+    await bound.fetch_device_status()
+    unit.reset_record()
+
+    bound.set_feature_quiet(True)
+    with pytest.raises(GreeConnectionError):
+        await bound.push_device_status()
+
+    assert [command[quiet] for command in command_values(unit)] == [2]
+
+    unit.values[GreeProp.FEAT_ENERGY_SAVING.value] = 0
+    await bound.fetch_device_status()
+    unit.reset_record()
+
+    bound.set_feature_quiet(True)
+    await bound.push_device_status()
+
+    assert [command[quiet] for command in command_values(unit)] == [2, 1]
+    assert unit.values[quiet] == 1
 
 
 @pytest.mark.parametrize(("reported", "quiet"), [(0, False), (1, True), (2, True)])
@@ -2128,3 +2499,178 @@ async def test_energy_saving_leaves_unsupported_features_alone(
         )
     finally:
         await transport.disconnect()
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected_kwh"),
+    [
+        (2908, 290.8),
+        (0, 0.0),
+        (1, 0.1),
+        (-5, None),
+    ],
+)
+async def test_energy_total_reads_elcall_in_tenths_of_kwh(
+    unit: FakeGreeDevice, raw_value: int, expected_kwh: float | None
+) -> None:
+    """ElcAll reports cumulative energy in tenths of a kWh, including 0."""
+    unit.values[GreeProp.SENSOR_ENERGY_ENABLED.value] = 1
+    unit.values[GreeProp.SENSOR_ENERGY_TOTAL.value] = raw_value
+    device, transport = await bind(unit)
+
+    try:
+        assert device.supports_property(GreeProp.SENSOR_ENERGY_TOTAL)
+        assert device.energy_total_kwh == expected_kwh
+    finally:
+        await transport.disconnect()
+
+
+async def test_a_zero_elcall_without_elcen_is_dropped(unit: FakeGreeDevice) -> None:
+    """A unit without a meter can answer 0 for ElcAll: only ElcEn=1 makes 0 count."""
+    unit.values[GreeProp.SENSOR_ENERGY_ENABLED.value] = 0
+    unit.values[GreeProp.SENSOR_ENERGY_TOTAL.value] = 0
+    device, transport = await bind(unit)
+
+    try:
+        assert not device.supports_property(GreeProp.SENSOR_ENERGY_ENABLED)
+        assert not device.supports_property(GreeProp.SENSOR_ENERGY_TOTAL)
+        assert device.energy_total_kwh is None
+
+        unit.reset_record()
+        await device.fetch_device_status()
+
+        polled = status_columns(unit)
+        assert GreeProp.SENSOR_ENERGY_TOTAL.value not in polled
+        assert GreeProp.SENSOR_ENERGY_ENABLED.value not in polled
+
+        # ElcAll is not accepted from a push either.
+        device._process_new_state({GreeProp.SENSOR_ENERGY_TOTAL.value: "0"})  # noqa: SLF001
+        assert device.energy_total_kwh is None
+    finally:
+        await transport.disconnect()
+
+
+async def test_a_counting_elcall_without_elcen_is_kept(unit: FakeGreeDevice) -> None:
+    """An ElcAll above 0 is a real counter, whatever ElcEn says."""
+    unit.values[GreeProp.SENSOR_ENERGY_ENABLED.value] = 0
+    unit.values[GreeProp.SENSOR_ENERGY_TOTAL.value] = 2908
+    device, transport = await bind(unit)
+
+    try:
+        assert not device.supports_property(GreeProp.SENSOR_ENERGY_ENABLED)
+        assert device.supports_property(GreeProp.SENSOR_ENERGY_TOTAL)
+        assert device.energy_total_kwh == 290.8
+    finally:
+        await transport.disconnect()
+
+
+async def test_energy_total_updates_on_poll(unit: FakeGreeDevice) -> None:
+    """A new ElcAll reading updates energy_total_kwh on the next poll."""
+    unit.values[GreeProp.SENSOR_ENERGY_TOTAL.value] = 2908
+    device, transport = await bind(unit)
+
+    try:
+        assert device.energy_total_kwh == 290.8
+
+        unit.values[GreeProp.SENSOR_ENERGY_TOTAL.value] = 2915
+        await device.fetch_device_status()
+        assert device.energy_total_kwh == 291.5
+    finally:
+        await transport.disconnect()
+
+
+async def test_a_unit_without_energy_meter_drops_elcall(
+    unit: FakeGreeDevice,
+) -> None:
+    """The first poll drops ElcAll when the unit does not answer it."""
+    unit.unsupported_props = {GreeProp.SENSOR_ENERGY_TOTAL.value}
+    device, transport = await bind(unit)
+
+    try:
+        assert not device.supports_property(GreeProp.SENSOR_ENERGY_TOTAL)
+        assert device.energy_total_kwh is None
+
+        unit.reset_record()
+        await device.fetch_device_status()
+
+        polled = status_columns(unit)
+        assert GreeProp.POWER.value in polled
+        assert GreeProp.SENSOR_ENERGY_TOTAL.value not in polled
+    finally:
+        await transport.disconnect()
+
+
+async def test_an_empty_energy_answer_drops_elcall(unit: FakeGreeDevice) -> None:
+    """An empty string for ElcAll is treated as unsupported."""
+    unit.values[GreeProp.SENSOR_ENERGY_TOTAL.value] = ""
+    device, transport = await bind(unit)
+
+    try:
+        assert not device.supports_property(GreeProp.SENSOR_ENERGY_TOTAL)
+        assert device.energy_total_kwh is None
+    finally:
+        await transport.disconnect()
+
+
+async def test_elcen_over_udp_without_elcall_drops_both(
+    unit: FakeGreeDevice,
+) -> None:
+    """Over UDP no push arrives, so ElcEn=1 without ElcAll gives no energy sensor."""
+    unit.values[GreeProp.SENSOR_ENERGY_ENABLED.value] = 1
+    unit.unsupported_props = {GreeProp.SENSOR_ENERGY_TOTAL.value}
+    device, transport = await bind(unit)
+
+    try:
+        assert not device.supports_property(GreeProp.SENSOR_ENERGY_ENABLED)
+        assert not device.supports_property(GreeProp.SENSOR_ENERGY_TOTAL)
+        assert device.energy_total_kwh is None
+
+        unit.reset_record()
+        await device.fetch_device_status()
+        polled = status_columns(unit)
+        assert GreeProp.SENSOR_ENERGY_ENABLED.value not in polled
+        assert GreeProp.SENSOR_ENERGY_TOTAL.value not in polled
+
+        # ElcAll is not accepted from anywhere else either.
+        device._process_new_state({GreeProp.SENSOR_ENERGY_TOTAL.value: "2908"})  # noqa: SLF001
+        assert device.energy_total_kwh is None
+    finally:
+        await transport.disconnect()
+
+
+async def test_elcen_keeps_accepting_pushed_elcall_when_poll_omits_it(
+    unit: FakeGreeDevice, broker: FakeMqttBroker
+) -> None:
+    """Firmware 2.07 answers ElcEn=1 in polls and sends ElcAll only via pushes."""
+    unit.values[GreeProp.SENSOR_ENERGY_ENABLED.value] = 1
+    unit.unsupported_props = {GreeProp.SENSOR_ENERGY_TOTAL.value}
+    device, transport = await bind_over_mqtt(broker, unit)
+
+    try:
+        assert device.supports_property(GreeProp.SENSOR_ENERGY_ENABLED)
+        assert not device.supports_property(GreeProp.SENSOR_ENERGY_TOTAL)
+        assert device.energy_total_kwh is None
+
+        # ElcAll is no longer polled, so subsequent polls do not ask for it.
+        unit.reset_record()
+        await device.fetch_device_status()
+        polled = [
+            col
+            for pack in unit.packs
+            if pack.get("t") == "status"
+            for col in pack["cols"]
+        ]
+        assert GreeProp.SENSOR_ENERGY_TOTAL.value not in polled
+
+        # An unsolicited status push carrying ElcAll is still accepted.
+        device._process_new_state({GreeProp.SENSOR_ENERGY_TOTAL.value: "2908"})  # noqa: SLF001
+        assert device.supports_property(GreeProp.SENSOR_ENERGY_TOTAL)
+        assert device.energy_total_kwh == 290.8
+    finally:
+        await transport.disconnect()
+
+
+def test_elcen_is_asked_only_once_in_a_full_sweep() -> None:
+    """ElcEn moved from OtherProps to GreeProp, not into both."""
+    assert GreeProp.SENSOR_ENERGY_ENABLED.value == "ElcEn"
+    assert "ElcEn" not in {prop.value for prop in OtherProps}

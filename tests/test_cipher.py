@@ -6,6 +6,7 @@ recorded byte string cannot cancel itself out.
 """
 
 import base64
+import json
 
 from aiogree.cipher import (
     GCM_ADD,
@@ -19,6 +20,8 @@ from aiogree.cipher import (
 )
 from aiogree.errors import GreeError
 import pytest
+
+from .fakes.device import NON_UTF8_V2_CIPHERTEXT, NON_UTF8_V2_TAG
 
 # A 16 character key that is not a real device key.
 KNOWN_KEY = "0123456789abcdef"
@@ -92,6 +95,30 @@ def test_v2_without_a_tag_raises() -> None:
 
     with pytest.raises(GreeError):
         cipher.decrypt(encrypted, None)
+
+
+def test_v2_reads_a_pack_with_bytes_that_are_not_utf8() -> None:
+    """A verified GCM pack with 0xFF bytes in a value still decrypts (issue 677).
+
+    The tag proves the data comes from the device, so a byte that is not UTF-8
+    must not fail the scan, and with it the bind.
+    """
+    plain = CipherV2(None).decrypt(NON_UTF8_V2_CIPHERTEXT, NON_UTF8_V2_TAG)
+
+    pack = json.loads(plain)
+    assert pack["t"] == "dev"
+    assert pack["cid"] == "a1b2c3d4e5f6"
+    assert pack["mac"] == "a1b2c3d4e5f6"
+    # Replaced, not dropped: see the comment in CipherV2.decrypt
+    assert pack["bc"] == "\ufffd" * 8
+
+
+def test_v2_tag_mismatch_raises_for_bytes_that_are_not_utf8() -> None:
+    """The lenient decode comes after the tag check, never instead of it."""
+    wrong_tag = base64.b64encode(b"\x00" * 16).decode()
+
+    with pytest.raises(GreeError):
+        CipherV2(None).decrypt(NON_UTF8_V2_CIPHERTEXT, wrong_tag)
 
 
 def test_get_cipher_without_a_version_raises() -> None:

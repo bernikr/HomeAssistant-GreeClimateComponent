@@ -1,5 +1,6 @@
 """Contains the API to interface with the Gree device."""
 
+import asyncio
 from collections.abc import Mapping
 import logging
 import math
@@ -10,6 +11,7 @@ from packaging.version import Version
 
 from .api import (
     QUIET_ON,
+    QUIET_ON_FALLBACK,
     TARGET_TEMPERATURE_OFFSETS,
     ZONE_CONTROLLER_AC_UNIT_SUFFIX,
     ZONE_CONTROLLER_FAN_TURBO,
@@ -35,6 +37,7 @@ from .api import (
 from .cloud_api import FirmwareInfoResponse, GreeRegion, gree_get_latest_firmware_info
 from .const import (
     DEFAULT_DEVICE_USERID,
+    ENERGY_SCALE,
     MAX_HUM_COOL_P,
     MAX_HUM_DRY_P,
     MIN_HUM_COOL_P,
@@ -97,6 +100,13 @@ TELEMETRY_TEMPERATURE_WINDOWS_C: dict[GreeProp, tuple[float, float]] = {
 # offset" only by a raw value below -2.
 OUTDOOR_TEMPERATURE_WINDOW_C: tuple[float, float] = (-40.0, 60.0)
 
+# Raw room values that show a TemSen which is not a temperature. Some units
+# answer it with a small constant while EnvTem holds the room. Under 20 would
+# be below -20 degrees on a unit with the 40 offset, and an EnvTem of 40 or
+# more says the unit uses that offset.
+IMPLAUSIBLE_TEMSEN_RAW_BELOW = 20
+OFFSET_ENVTEM_RAW_FROM = 40
+
 
 class GreeDevice:
     """Representation of a Gree device."""
@@ -135,6 +145,20 @@ class GreeDevice:
             for prop, (low, high) in TELEMETRY_TEMPERATURE_WINDOWS_C.items()
         }
         self._beeper = False
+
+        # The value that turns Quiet on, and whether QUIET_ON_FALLBACK was
+        # tried. Kept in memory only, so each start tries again (issue 633).
+        # See _quiet_fallback_applies.
+        self._quiet_on_value: int = QUIET_ON
+        self._quiet_fallback_tried: bool = False
+
+        # The values of the last push that failed, for requeue_failed_values.
+        self._failed_values: dict[GreeProp, int] = {}
+
+        # One push at a time. A push copies pending when it starts, so a
+        # second push while the first waits would send the same values again,
+        # without the Quiet fallback (PR 664).
+        self._push_lock = asyncio.Lock()
 
         self._firmware_version: str | None = None
         self._firmware_code: str | None = None
@@ -488,7 +512,16 @@ class GreeDevice:
         self._process_new_state(result.prop_values)
 
     async def push_device_status(self) -> None:
-        """Send the new local device state to the device and updates local state if successfull."""
+        """Send the new local device state to the device and updates local state if successfull.
+
+        A push that starts while another one runs waits for it, and then
+        sends only what is still pending.
+        """
+        async with self._push_lock:
+            await self._push_device_status()
+
+    async def _push_device_status(self) -> None:
+        """Send the pending values in one command, see push_device_status."""
 
         _LOGGER.debug(
             "[%s:%s] Trying to set status",
@@ -514,9 +547,18 @@ class GreeDevice:
         if self.supports_property(GreeProp.BEEPER_NEW):
             self._state.set(GreeProp.BEEPER_NEW, 1 if self._beeper else 0)
 
+        sent = dict(self._state.pending)
         try:
-            sent = dict(self._state.pending)
-            await self._api.set_props({k.value: v for k, v in sent.items()})
+            try:
+                applied = await self._send_values(sent)
+            except Exception:
+                # Kept in pending, the values would show as set, and they would
+                # ride along in every later command and make it fail too
+                # (issue 633). A value set while the command was on its way
+                # stays.
+                self._state.drop_pending(sent)
+                self._failed_values = sent
+                raise
 
             _LOGGER.debug("[%s:%s] Device status set", self.unique_id, self.transport)
             # A VRF gateway answers the read below from its cache, with the old
@@ -525,11 +567,14 @@ class GreeDevice:
             # value the unit corrects, for example an unsupported swing mode,
             # then shows at once.
             if self.is_sub_unit:
-                self._state.hold(sent)
-            self._state.clear_pending()
+                self._state.hold(applied)
+            self._state.drop_pending(sent)
+            self._failed_values = {}
 
             await self.fetch_device_status()
-            self._log_unconfirmed_values(sent)
+            if applied is not sent:
+                self._learn_quiet_value()
+            self._log_unconfirmed_values(applied)
 
         except GreeConnectionError, GreeProtocolError:
             _LOGGER.exception(
@@ -547,6 +592,82 @@ class GreeDevice:
             )
             raise GreeError(f"Error setting device {self._mac_addr} status") from err
 
+    async def _send_values(self, sent: dict[GreeProp, int]) -> dict[GreeProp, int]:
+        """Send the values in one command.
+
+        Returns the values of the command the unit answered. That is `sent`
+        itself, or a copy with Quiet QUIET_ON_FALLBACK, see
+        _quiet_fallback_applies.
+        """
+        try:
+            await self._api.set_props({k.value: v for k, v in sent.items()})
+        except GreeConnectionError:
+            if not self._quiet_fallback_applies(sent):
+                raise
+        else:
+            return sent
+
+        self._quiet_fallback_tried = True
+        retry = {**sent, GreeProp.FEAT_QUIET_MODE: QUIET_ON_FALLBACK}
+        _LOGGER.info(
+            "[%s:%s] No answer to a command with Quiet %d. Sending it again with Quiet %d",
+            self.unique_id,
+            self.transport,
+            QUIET_ON,
+            QUIET_ON_FALLBACK,
+        )
+        await self._api.set_props({k.value: v for k, v in retry.items()})
+        return retry
+
+    def _quiet_fallback_applies(self, sent: Mapping[GreeProp, int]) -> bool:
+        """Return True when a command without an answer is worth a Quiet 1 try.
+
+        Some units never answer a command with Quiet 2, but answer and take
+        Quiet 1 (issue 633). The try costs a second full set of retries, so it
+        runs at most once per start: the unit must still answer a status read,
+        or it is offline and not refusing Quiet. A sub-unit is left out,
+        because its read comes from the gateway cache and cannot confirm
+        Quiet 1. So is a unit in Energy Saving or Smart Heat: it ignores Quiet,
+        so the read cannot confirm Quiet 1 and the one try would be wasted.
+        """
+        return (
+            sent.get(GreeProp.FEAT_QUIET_MODE) == QUIET_ON
+            and not self._quiet_fallback_tried
+            and not self.is_sub_unit
+            and not (self.feature_energy_saving or self.feature_smart_heat)
+            and self.available
+        )
+
+    def _learn_quiet_value(self) -> None:
+        """Keep Quiet QUIET_ON_FALLBACK when the read after it shows Quiet on."""
+        if self._state.raw.get(GreeProp.FEAT_QUIET_MODE, 0):
+            self._quiet_on_value = QUIET_ON_FALLBACK
+            _LOGGER.warning(
+                "[%s] The unit does not answer a command with Quiet %d, but takes Quiet %d. Using %d to turn Quiet on until the integration starts again",
+                self.unique_id,
+                QUIET_ON,
+                QUIET_ON_FALLBACK,
+                QUIET_ON_FALLBACK,
+            )
+            return
+
+        _LOGGER.info(
+            "[%s] The unit answered Quiet %d, but reports Quiet off. Keeping Quiet %d",
+            self.unique_id,
+            QUIET_ON_FALLBACK,
+            QUIET_ON,
+        )
+
+    def requeue_failed_values(self) -> None:
+        """Put the values of the last failed push back in pending.
+
+        A failed push drops its values from pending. The coordinator calls this
+        before it sends again to a new IP address. A value set since the
+        failure is newer, so it stays.
+        """
+        self._state.restore_pending(self._failed_values)
+        self._failed_values = {}
+
     def _remove_unsupported_props(self) -> None:
         """Remove unsupported properties from the list to update."""
 
@@ -559,6 +680,16 @@ class GreeDevice:
 
         # Remove all unsupported properties
         self._state.invalidate_missing_properties()
+
+        # A TemSen that cannot be the room must not win over EnvTem only
+        # because it is not 0.
+        temsen = self._state.get(GreeProp.SENSOR_INDOOR_TEMPERATURE_1, 0)
+        envtem = self._state.get(GreeProp.SENSOR_INDOOR_TEMPERATURE_2, 0)
+        if (
+            0 < temsen < IMPLAUSIBLE_TEMSEN_RAW_BELOW
+            and envtem >= OFFSET_ENVTEM_RAW_FROM
+        ):
+            self._state.remove(GreeProp.SENSOR_INDOOR_TEMPERATURE_1)
 
         # Sensors should also be invalidated if their values are not expected (=0)
         self._indoor_temp_sensor_prop = self._state.invalidate_missing_property_group(
@@ -593,16 +724,8 @@ class GreeDevice:
         # (issue 615). So the user turns the frequency on as a feature, and
         # compressor_running only trusts a 0 after a value above 0.
 
-        # The ducted unit of a zone controller answers StTem and StFahFlg too,
-        # always with 0, the same as a zone set to 16 degrees Celsius. It has
-        # no target temperature of its own, each zone has one.
-        if self._device_type is DeviceType.ZONE_CONTROLLER:
-            for prop in (
-                GreeProp.TARGET_TEMPERATURE_2,
-                GreeProp.TARGET_TEMPERATURE_BIT_2,
-            ):
-                if prop in self._state.polled_properties:
-                    self._state.remove(prop)
+        self._detect_energy_props()
+        self._drop_zone_controller_targets()
 
         # 0 is a valid value in these groups: StTem 0 is 16 degrees Celsius,
         # the bits are 0 or 1, and unit 0 is Celsius. So only a column that
@@ -635,6 +758,43 @@ class GreeDevice:
         # answer a command that holds certain columns (issue 633), so a column
         # that no configured feature needs is neither polled nor written.
         self._state.apply_capabilities()
+
+    def _detect_energy_props(self) -> None:
+        """Keep or drop the cumulative energy columns after the bind poll."""
+        # Cumulative energy. ElcEn is kept only when it is not 0: it says that
+        # the unit has an energy meter. With it, ElcAll is kept at 0 too,
+        # because a new unit starts at 0. Without it, an ElcAll of 0 is
+        # dropped: a unit without a meter can answer 0 for the column, like
+        # the compressor telemetry in _remove_unsupported_props.
+        # Some units answer ElcEn=1 in status polls while sending ElcAll only in
+        # unsolicited MQTT status pushes (seen on firmware 2.07, protocol 3.2.M).
+        # So with ElcEn=1 a pushed ElcAll is accepted even when the status
+        # poll of the bind left ElcAll out, but only over a transport that
+        # delivers pushes. Over UDP no ElcAll would ever arrive, so ElcEn is
+        # dropped too and the unit gets no energy sensor.
+        self._state.invalidate_missing_property_group([GreeProp.SENSOR_ENERGY_ENABLED])
+        if not self._state.detects(GreeProp.SENSOR_ENERGY_ENABLED):
+            self._state.invalidate_missing_property_group(
+                [GreeProp.SENSOR_ENERGY_TOTAL]
+            )
+        elif not self._state.detects(GreeProp.SENSOR_ENERGY_TOTAL):
+            if self.transport is not None and self.transport.pushes_status:
+                self._state.accept_pushed(GreeProp.SENSOR_ENERGY_TOTAL)
+            else:
+                self._state.remove(GreeProp.SENSOR_ENERGY_ENABLED)
+
+    def _drop_zone_controller_targets(self) -> None:
+        """Drop the target temperature columns a zone controller answers with 0."""
+        # The ducted unit of a zone controller answers StTem and StFahFlg too,
+        # always with 0, the same as a zone set to 16 degrees Celsius. It has
+        # no target temperature of its own, each zone has one.
+        if self._device_type is DeviceType.ZONE_CONTROLLER:
+            for prop in (
+                GreeProp.TARGET_TEMPERATURE_2,
+                GreeProp.TARGET_TEMPERATURE_BIT_2,
+            ):
+                if prop in self._state.polled_properties:
+                    self._state.remove(prop)
 
     def gather_diagnostics(self) -> dict[str, Any]:
         """Return diagnostic info for the device."""
@@ -1008,6 +1168,18 @@ class GreeDevice:
     def outdoor_coil_temperature_c(self) -> int | None:
         """Return the outdoor unit coil temperature if available."""
         return self._telemetry_temperature_c(GreeProp.SENSOR_OUTDOOR_COIL_TEMPERATURE)
+
+    @property
+    def energy_total_kwh(self) -> float | None:
+        """Return cumulative energy consumption in kWh if available."""
+        if not self._state.supports(GreeProp.SENSOR_ENERGY_TOTAL):
+            return None
+
+        raw = self._state.get(GreeProp.SENSOR_ENERGY_TOTAL)
+        if raw is None or raw < 0:
+            return None
+
+        return round(raw * ENERGY_SCALE, 1)
 
     @property
     def power_mode(self) -> bool:
@@ -1443,9 +1615,10 @@ class GreeDevice:
         This mode is ignored until Energy Saving or Smart Heat features are disabled.
         """
 
-        # The Gree app sends 2, not 1. Many units ignore Quiet 1 (issue #491),
-        # so do not change this back to set_bool().
-        self._state.set(GreeProp.FEAT_QUIET_MODE, QUIET_ON if value else 0)
+        # The Gree app sends 2, not 1. On some units Quiet 1 does not make the
+        # unit quiet (issue #491), so do not change this back to set_bool(). A unit that
+        # never answers Quiet 2 gets 1 once it took it (issue 633).
+        self._state.set(GreeProp.FEAT_QUIET_MODE, self._quiet_on_value if value else 0)
 
         # Quiet and Turbo exclude each other, as in the Gree app: Quiet on turns
         # Turbo off. Only for a unit that has Turbo, so no unknown column is sent.

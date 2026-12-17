@@ -40,7 +40,7 @@ With the option **Remember Target Temperature per Mode** on, the climate entity 
 Turbo and Quiet are not fan speeds on the unit but separate features. The integration shows them as fan modes because that is how the remote presents them.
 
 - **Turbo** runs the fan at its maximum. Only in Cool and Heat mode. Selecting it in another mode fails with a message.
-- **Quiet** runs the fan at its most quiet speed. The integration turns it on the same way as the Gree app. The fan mode shows Quiet whenever the unit reports Quiet as on, also when you turned it on with the remote.
+- **Quiet** runs the fan at its most quiet speed. The integration turns it on the same way as the Gree app. A unit that does not answer that command gets the other Quiet value once; when the unit takes it, the integration uses it until Home Assistant restarts. The fan mode shows Quiet whenever the unit reports Quiet as on, also when you turned it on with the remote.
 - The unit ignores both while Power Save or Smart Heat 8°C is on. The integration logs that and leaves the setting for when those are turned off.
 - Turbo and Quiet exclude each other, as in the Gree app: turning one on turns the other off.
 - Selecting a normal speed turns Turbo and Quiet off.
@@ -74,6 +74,7 @@ Created when the unit has the sensor. Some are disabled by default: enable them 
 | Indoor Temperature | °C | yes | The room temperature the unit measures. |
 | Outdoor Temperature | °C | no, for a device added from 5.0 on | The outdoor unit's temperature sensor. A device that already had this sensor keeps it as it was. |
 | Indoor Humidity | % | yes | The room humidity the unit measures. |
+| Energy | kWh | yes | Cumulative energy consumption reported by the unit (`ElcAll`). Compatible with the Home Assistant Energy dashboard. |
 | Compressor Frequency | Hz | no | How fast the compressor runs. 0 while it rests. Needs the feature Compressor Running. Some units always report 0, also while the compressor runs. |
 | Compressor Temperature | °C | no | The temperature of the compressor. |
 | Indoor Coil Temperature | °C | no | The temperature of the coil in the indoor unit. |
@@ -145,7 +146,7 @@ With **Restore Entities** on, which is the default, the integration sends the la
 
 Three switches are always restored, whatever the option says: Beeper, Auto X-Fan and Auto Display Light. Their state lives in Home Assistant and not on the unit.
 
-Sensors and the Temperature Units select are not restored. They show the device values as soon as the first poll comes in. A select that was unavailable when Home Assistant stopped, because the unit was in another mode, is not restored either.
+Sensors and the Temperature Units select are not restored. They show the device values as soon as the first poll comes in. The Energy sensor is the exception: it restores its last known Home Assistant value across restarts until the unit sends a new reading (it never writes to the unit). The value is stored in kWh, so it is also restored when the sensor is set to show another unit. A select that was unavailable when Home Assistant stopped, because the unit was in another mode, is not restored either.
 
 ## Polling and pushed updates
 
